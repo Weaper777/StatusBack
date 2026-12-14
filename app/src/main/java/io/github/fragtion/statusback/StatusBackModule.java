@@ -5,10 +5,12 @@ import android.content.Context;
 import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.database.ContentObserver;
+import android.graphics.Canvas;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.util.Log;
+import android.view.View;
 import android.widget.TextView;
 
 import java.lang.ClassLoader;
@@ -18,6 +20,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
@@ -37,6 +40,10 @@ public final class StatusBackModule extends XposedModule {
 
     private static final String PKG = "com.android.systemui.statusbar.phone.ui.";
 
+    private static final Pattern OLD_CARRIER =
+        Pattern.compile("k[o\\u00f6]lbi", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+    private static final String NEW_CARRIER = "LIBERTY";
+
     private static volatile Set<String> restore = parse(DEFAULT);
     private static final Set<String> SEEN = Collections.synchronizedSet(new HashSet<>());
     private static Field locField, ctxField, ctlField;
@@ -53,6 +60,7 @@ public final class StatusBackModule extends XposedModule {
         ClassLoader cl = param.getDefaultClassLoader();
         unboldClock(cl);
         unboldBattery(cl);
+        renameCarrier();
         try {
             Class<?> impl = cl.loadClass(PKG + "StatusBarIconControllerImpl");
             Class<?> mgr = cl.loadClass(PKG + "IconManager");
@@ -87,35 +95,66 @@ public final class StatusBackModule extends XposedModule {
         }
     }
 
-    /** Re-applies a regular weight after SystemUI sets the status-bar clock font. */
+    /**
+     * Keeps the status-bar clock at regular weight, also with the system "bold font"
+     * setting on: the paint is corrected right before each draw.
+     */
     private void unboldClock(ClassLoader cl) {
         try {
-            String name = "com.android.systemui.statusbar.policy.QSClockIndicatorView";
-            Class<?> view = cl.loadClass(name);
-            Class<?> task = cl.loadClass(name + "$refreshTypeface$1");
-            Field owner = field(task, "this$0");
-            Method realign = view.getDeclaredMethod("realignText");
-            realign.setAccessible(true);
-            Method run = task.getDeclaredMethod("run");
-            run.setAccessible(true);
+            Class<?> view = cl.loadClass("com.android.systemui.statusbar.policy.QSClockIndicatorView");
+            Method draw = TextView.class.getDeclaredMethod("onDraw", Canvas.class);
+            draw.setAccessible(true);
 
-            hook(run)
+            hook(draw)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
-                    Object result = chain.proceed();
-                    try {
-                        TextView clock = (TextView) owner.get(chain.getThisObject());
-                        clock.setTypeface(Typeface.create(clock.getTypeface(), 400, false));
-                        realign.invoke(clock);
-                    } catch (Throwable t) {
-                        Log.w(TAG, "clock weight failed", t);
+                    Object self = chain.getThisObject();
+                    if (view.isInstance(self)) {
+                        Paint paint = ((TextView) self).getPaint();
+                        Typeface t = paint.getTypeface();
+                        if (t != null && t.getWeight() != 400) paint.setTypeface(regular(t));
+                        paint.setFakeBoldText(false);
                     }
-                    return result;
+                    return chain.proceed();
                 });
 
             log(Log.INFO, TAG, "Installed status-bar clock weight hook.");
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "Could not install clock hook.", t);
+        }
+    }
+
+    /** Renames the carrier label on the lock screen and quick panel (display only). */
+    private void renameCarrier() {
+        try {
+            Method setText = TextView.class.getDeclaredMethod(
+                "setText", CharSequence.class, TextView.BufferType.class);
+
+            hook(setText)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object text = chain.getArg(0);
+                    if (text == null || !OLD_CARRIER.matcher(text.toString()).find()
+                            || !isCarrierLabel((TextView) chain.getThisObject())) {
+                        return chain.proceed();
+                    }
+                    return chain.proceed(new Object[] { NEW_CARRIER, chain.getArg(1) });
+                });
+
+            log(Log.INFO, TAG, "Installed carrier name hook.");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "Could not install carrier name hook.", t);
+        }
+    }
+
+    /** Limits the rename to carrier views, so notification text is never touched. */
+    private static boolean isCarrierLabel(TextView v) {
+        if (v.getClass().getName().contains("Carrier")) return true;
+        try {
+            return v.getId() != View.NO_ID
+                && v.getResources().getResourceEntryName(v.getId()).contains("carrier");
+        } catch (Throwable t) {
+            return false;
         }
     }
 
