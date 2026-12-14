@@ -54,7 +54,7 @@ public final class StatusBackModule extends XposedModule {
             locField = field(mgr, "mLocation");
             ctxField = field(mgr, "mContext");
             ctlField = field(mgr, "mController");
-            refresh = impl.getDeclaredMethod("refreshIconGroups");
+            refresh = impl.getDeclaredMethod("refreshIconGroups", int.class);
             refresh.setAccessible(true);
             Method target = impl.getDeclaredMethod("hideBySimplification", mgr, String.class);
             target.setAccessible(true);
@@ -99,7 +99,7 @@ public final class StatusBackModule extends XposedModule {
                     public void onChange(boolean selfChange) {
                         reload(cr);
                         try {
-                            if (controller != null) refresh.invoke(controller);
+                            if (controller != null) refresh.invoke(controller, 0);
                         } catch (Throwable t) {
                             Log.w(TAG, "refreshIconGroups failed", t);
                         }
