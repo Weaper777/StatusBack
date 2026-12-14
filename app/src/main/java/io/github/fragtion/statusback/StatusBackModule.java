@@ -2,11 +2,14 @@ package io.github.fragtion.statusback;
 
 import android.content.ContentResolver;
 import android.content.Context;
+import android.graphics.Paint;
+import android.graphics.Typeface;
 import android.database.ContentObserver;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.util.Log;
+import android.widget.TextView;
 
 import java.lang.ClassLoader;
 import java.lang.reflect.Field;
@@ -48,6 +51,8 @@ public final class StatusBackModule extends XposedModule {
         }
 
         ClassLoader cl = param.getDefaultClassLoader();
+        unboldClock(cl);
+        unboldBattery(cl);
         try {
             Class<?> impl = cl.loadClass(PKG + "StatusBarIconControllerImpl");
             Class<?> mgr = cl.loadClass(PKG + "IconManager");
@@ -80,6 +85,94 @@ public final class StatusBackModule extends XposedModule {
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "Could not install hook; firmware class/method may differ.", t);
         }
+    }
+
+    /** Re-applies a regular weight after SystemUI sets the status-bar clock font. */
+    private void unboldClock(ClassLoader cl) {
+        try {
+            String name = "com.android.systemui.statusbar.policy.QSClockIndicatorView";
+            Class<?> view = cl.loadClass(name);
+            Class<?> task = cl.loadClass(name + "$refreshTypeface$1");
+            Field owner = field(task, "this$0");
+            Method realign = view.getDeclaredMethod("realignText");
+            realign.setAccessible(true);
+            Method run = task.getDeclaredMethod("run");
+            run.setAccessible(true);
+
+            hook(run)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object result = chain.proceed();
+                    try {
+                        TextView clock = (TextView) owner.get(chain.getThisObject());
+                        clock.setTypeface(Typeface.create(clock.getTypeface(), 400, false));
+                        realign.invoke(clock);
+                    } catch (Throwable t) {
+                        Log.w(TAG, "clock weight failed", t);
+                    }
+                    return result;
+                });
+
+            log(Log.INFO, TAG, "Installed status-bar clock weight hook.");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "Could not install clock hook.", t);
+        }
+    }
+
+    /**
+     * Regular weight for the battery percentage. SystemUI has two renderers:
+     * the classic drawable and the Compose view, so both are covered.
+     */
+    private void unboldBattery(ClassLoader cl) {
+        try {
+            Class<?> drawable = cl.loadClass("com.android.systemui.battery.SamsungBatteryMeterDrawable");
+            Method resolve = drawable.getDeclaredMethod("resolveTypeface");
+            resolve.setAccessible(true);
+            hook(resolve)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept(chain -> regular((Typeface) chain.proceed()));
+            log(Log.INFO, TAG, "Installed battery drawable weight hook.");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "Could not install battery drawable hook.", t);
+        }
+
+        try {
+            Class<?> compose = cl.loadClass("com.android.systemui.battery.view.SamsungBatteryComposeViewKt");
+            final ThreadLocal<Boolean> inBattery = new ThreadLocal<>();
+            int found = 0;
+            for (Method m : compose.getDeclaredMethods()) {
+                if (!"SamsungBatteryComposeView".equals(m.getName())) continue;
+                m.setAccessible(true);
+                hook(m)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Boolean before = inBattery.get();
+                        inBattery.set(Boolean.TRUE);
+                        try {
+                            return chain.proceed();
+                        } finally {
+                            inBattery.set(before);
+                        }
+                    });
+                found++;
+            }
+            if (found == 0) throw new NoSuchMethodException("SamsungBatteryComposeView");
+
+            // Only changes typefaces set while the battery view is being composed.
+            hook(Paint.class.getDeclaredMethod("setTypeface", Typeface.class))
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    if (!Boolean.TRUE.equals(inBattery.get())) return chain.proceed();
+                    return chain.proceed(new Object[] { regular((Typeface) chain.getArg(0)) });
+                });
+            log(Log.INFO, TAG, "Installed battery compose weight hook.");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "Could not install battery compose hook.", t);
+        }
+    }
+
+    private static Typeface regular(Typeface t) {
+        return t == null ? null : Typeface.create(t, 400, false);
     }
 
     /** First HOME call: grab controller + Context, load config, watch for changes. */
