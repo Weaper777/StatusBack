@@ -2,6 +2,8 @@ package io.github.fragtion.statusback;
 
 import android.content.ContentResolver;
 import android.content.Context;
+import android.content.res.Configuration;
+import android.content.res.Resources;
 import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.database.ContentObserver;
@@ -61,6 +63,7 @@ public final class StatusBackModule extends XposedModule {
         unboldClock(cl);
         unboldBattery(cl);
         renameCarrier();
+        forceIconOnlyNotifications(cl);
         try {
             Class<?> impl = cl.loadClass(PKG + "StatusBarIconControllerImpl");
             Class<?> mgr = cl.loadClass(PKG + "IconManager");
@@ -96,8 +99,8 @@ public final class StatusBackModule extends XposedModule {
     }
 
     /**
-     * Keeps the status-bar clock at regular weight, also with the system "bold font"
-     * setting on: the paint is corrected right before each draw.
+     * Regular weight for the status-bar clock while the system "bold font" setting is
+     * off; with it on, SystemUI's own styling is left alone.
      */
     private void unboldClock(ClassLoader cl) {
         try {
@@ -109,7 +112,7 @@ public final class StatusBackModule extends XposedModule {
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
                     Object self = chain.getThisObject();
-                    if (view.isInstance(self)) {
+                    if (!boldSetting() && view.isInstance(self)) {
                         Paint paint = ((TextView) self).getPaint();
                         Typeface t = paint.getTypeface();
                         if (t != null && t.getWeight() != 400) paint.setTypeface(regular(t));
@@ -169,7 +172,8 @@ public final class StatusBackModule extends XposedModule {
             resolve.setAccessible(true);
             hook(resolve)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .intercept(chain -> regular((Typeface) chain.proceed()));
+                .intercept(chain -> boldSetting()
+                    ? chain.proceed() : regular((Typeface) chain.proceed()));
             log(Log.INFO, TAG, "Installed battery drawable weight hook.");
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "Could not install battery drawable hook.", t);
@@ -201,7 +205,7 @@ public final class StatusBackModule extends XposedModule {
             hook(Paint.class.getDeclaredMethod("setTypeface", Typeface.class))
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
-                    if (!Boolean.TRUE.equals(inBattery.get())) return chain.proceed();
+                    if (boldSetting() || !Boolean.TRUE.equals(inBattery.get())) return chain.proceed();
                     return chain.proceed(new Object[] { regular((Typeface) chain.getArg(0)) });
                 });
             log(Log.INFO, TAG, "Installed battery compose weight hook.");
@@ -210,8 +214,34 @@ public final class StatusBackModule extends XposedModule {
         }
     }
 
+    /** True while the system "bold font" setting is on. */
+    private static boolean boldSetting() {
+        int adj = Resources.getSystem().getConfiguration().fontWeightAdjustment;
+        return adj > 0 && adj != Configuration.FONT_WEIGHT_ADJUSTMENT_UNDEFINED;
+    }
+
     private static Typeface regular(Typeface t) {
         return t == null ? null : Typeface.create(t, 400, false);
+    }
+
+    /**
+     * Always reports lock-screen notifications as "icons only" (the pre-One UI 7
+     * minimized style), regardless of clock size, orientation or fold state.
+     */
+    private void forceIconOnlyNotifications(ClassLoader cl) {
+        try {
+            Class<?> mgr = cl.loadClass("com.android.systemui.statusbar.LockscreenNotificationManager");
+            Method isIconsOnly = mgr.getDeclaredMethod("isNotificationIconsOnlyShowing");
+            isIconsOnly.setAccessible(true);
+
+            hook(isIconsOnly)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept(chain -> Boolean.TRUE);
+
+            log(Log.INFO, TAG, "Installed icon-only lock-screen notifications hook.");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "Could not install lock-screen notification hook.", t);
+        }
     }
 
     /** First HOME call: grab controller + Context, load config, watch for changes. */
