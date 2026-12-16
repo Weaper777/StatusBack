@@ -63,7 +63,6 @@ public final class StatusBackModule extends XposedModule {
         unboldClock(cl);
         unboldBattery(cl);
         renameCarrier();
-        forceIconOnlyNotifications(cl);
         try {
             Class<?> impl = cl.loadClass(PKG + "StatusBarIconControllerImpl");
             Class<?> mgr = cl.loadClass(PKG + "IconManager");
@@ -225,22 +224,22 @@ public final class StatusBackModule extends XposedModule {
     }
 
     /**
-     * Always reports lock-screen notifications as "icons only" (the pre-One UI 7
-     * minimized style), regardless of clock size, orientation or fold state.
+     * Writes "Icons" (1) for the lock-screen / quick-panel notification style
+     * (Settings.System "lockscreen_minimizing_notification": 0 = Cards, 1 = Icons,
+     * 2 = Dot), the same key and value SystemUI's own "Notification style" screen
+     * writes. Done once; left alone after that so the person can still change it
+     * from Settings.
      */
-    private void forceIconOnlyNotifications(ClassLoader cl) {
+    private static void forceIconOnlyNotifications(ContentResolver cr) {
         try {
-            Class<?> mgr = cl.loadClass("com.android.systemui.statusbar.LockscreenNotificationManager");
-            Method isIconsOnly = mgr.getDeclaredMethod("isNotificationIconsOnlyShowing");
-            isIconsOnly.setAccessible(true);
-
-            hook(isIconsOnly)
-                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                .intercept(chain -> Boolean.TRUE);
-
-            log(Log.INFO, TAG, "Installed icon-only lock-screen notifications hook.");
+            String key = "lockscreen_minimizing_notification";
+            int current = Settings.System.getInt(cr, key, 0);
+            if (current != 1) {
+                Settings.System.putInt(cr, key, 1);
+                Log.i(TAG, "Set lock-screen notification style to Icons (was " + current + ").");
+            }
         } catch (Throwable t) {
-            log(Log.ERROR, TAG, "Could not install lock-screen notification hook.", t);
+            Log.e(TAG, "Could not set lock-screen notification style.", t);
         }
     }
 
@@ -255,6 +254,7 @@ public final class StatusBackModule extends XposedModule {
             Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
             final ContentResolver cr = app.getContentResolver();
             reload(cr);
+            forceIconOnlyNotifications(cr);
             cr.registerContentObserver(Settings.Secure.getUriFor(KEY), false,
                 new ContentObserver(new Handler(Looper.getMainLooper())) {
                     @Override
