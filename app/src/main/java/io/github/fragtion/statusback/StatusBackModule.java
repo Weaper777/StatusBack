@@ -42,6 +42,21 @@ public final class StatusBackModule extends XposedModule {
 
     private static final String PKG = "com.android.systemui.statusbar.phone.ui.";
 
+    /**
+     * Lock screen "pill only": with notification style = Cards, never show the cards and
+     * collapse every notification into the compact pill (SystemUI's overflow shelf), the same
+     * state SystemUI itself uses when the large clock leaves no room for cards.
+     * Set to false to disable the hook without touching anything else.
+     */
+    private static final boolean PILL_ONLY = true;
+
+    /**
+     * Old behaviour: force the notification style to "Icons". Off by default because the
+     * pill lives inside the "Cards" style; with this on, SystemUI would flip the style back
+     * to Icons every time it restarts.
+     */
+    private static final boolean FORCE_ICONS_MODE = false;
+
     private static final Pattern OLD_CARRIER =
         Pattern.compile("k[o\\u00f6]lbi", Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     private static final String NEW_CARRIER = "LIBERTY";
@@ -63,6 +78,7 @@ public final class StatusBackModule extends XposedModule {
         unboldClock(cl);
         unboldBattery(cl);
         renameCarrier();
+        pillOnly(cl);
         try {
             Class<?> impl = cl.loadClass(PKG + "StatusBarIconControllerImpl");
             Class<?> mgr = cl.loadClass(PKG + "IconManager");
@@ -123,6 +139,39 @@ public final class StatusBackModule extends XposedModule {
             log(Log.INFO, TAG, "Installed status-bar clock weight hook.");
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "Could not install clock hook.", t);
+        }
+    }
+
+    /**
+     * Lock screen pill only. SystemUI computes how many notification cards fit
+     * (SharedNotificationContainerViewModel.getMaxNotifications -> SharedNotificationContainerBinder)
+     * and applies it through NotificationStackScrollLayoutController.setMaxDisplayedNotifications(int).
+     * A positive value means "show that many cards, rest in the shelf/pill"; 0 means "no cards,
+     * everything in the pill" (what happens by itself with the large clock); -1 means unlimited
+     * (shade, drag-down, bouncer-to-gone). Only positive values are turned into 0, so -1 and
+     * the controller's own keyguard/drag-down/bypass checks keep working unchanged.
+     */
+    private void pillOnly(ClassLoader cl) {
+        if (!PILL_ONLY) return;
+        try {
+            Class<?> nsslc = cl.loadClass(
+                "com.android.systemui.statusbar.notification.stack.NotificationStackScrollLayoutController");
+            Method m = nsslc.getDeclaredMethod("setMaxDisplayedNotifications", int.class);
+            m.setAccessible(true);
+
+            hook(m)
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept(chain -> {
+                    Object n = chain.getArg(0);
+                    if (n instanceof Integer && (Integer) n > 0) {
+                        return chain.proceed(new Object[] { 0 });
+                    }
+                    return chain.proceed();
+                });
+
+            log(Log.INFO, TAG, "Installed lock-screen pill-only hook.");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "Could not install pill-only hook.", t);
         }
     }
 
@@ -254,7 +303,7 @@ public final class StatusBackModule extends XposedModule {
             Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
             final ContentResolver cr = app.getContentResolver();
             reload(cr);
-            forceIconOnlyNotifications(cr);
+            if (FORCE_ICONS_MODE) forceIconOnlyNotifications(cr);
             cr.registerContentObserver(Settings.Secure.getUriFor(KEY), false,
                 new ContentObserver(new Handler(Looper.getMainLooper())) {
                     @Override
